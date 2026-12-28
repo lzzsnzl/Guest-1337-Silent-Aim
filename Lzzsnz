@@ -1,0 +1,466 @@
+local prevUnload = rawget(_G, "__GUEST1337_SILENT_UNLOAD")
+if type(prevUnload) == "function" then
+	pcall(prevUnload)
+end
+
+local Workspace = game:GetService("Workspace")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+
+local clock = os.clock
+local clamp = math.clamp
+local abs = math.abs
+local v3 = Vector3.new
+local cfNew = CFrame.new
+local cfLookAt = CFrame.lookAt
+
+local CONFIG = {
+	ENABLED = true,
+	MAX_RANGE = 16.0,
+	MAX_HEIGHT_DIFF = 7.5,
+	REQUIRE_CLEAR_WALL = true,
+	PREDICTION_MULT = 1.0,
+	PING_WEIGHT = 0.5,
+	MAX_LEAD_SEC = 0.30,
+	ACTIVE_WINDOW_SEC = 0.55,
+}
+
+local active = true
+local conns, charConns = {}, {}
+
+local charRepMod = nil
+local origSerialize = nil
+local wrappedSerialize = nil
+
+local punchAnimIds = {}
+local state = {
+	silentUntil = 0,
+	activeTrack = nil,
+	cachedPing = 0.05,
+	lastPingAt = 0,
+	lastAimCF = nil,
+}
+
+local losParams = RaycastParams.new()
+losParams.FilterType = Enum.RaycastFilterType.Exclude
+losParams.IgnoreWater = true
+losParams.RespectCanCollide = true
+
+local function clearList(list)
+	for i = #list, 1, -1 do
+		local c = list[i]
+		list[i] = nil
+		if c and c.Connected then
+			c:Disconnect()
+		end
+	end
+end
+
+local function extractAnimIds(val, outSet, depth)
+	if (depth or 0) > 3 or val == nil then
+		return
+	end
+	local t = type(val)
+	if t == "string" or t == "number" then
+		local id = tostring(val):match("%d+")
+		if id then
+			outSet[id] = true
+		end
+	elseif typeof(val) == "Instance" and val:IsA("Animation") then
+		local id = tostring(val.AnimationId):match("%d+")
+		if id then
+			outSet[id] = true
+		end
+	elseif t == "table" then
+		for k, v in pairs(val) do
+			local ks = tostring(k):lower()
+			if not ks:find("block", 1, true) and not ks:find("charge", 1, true) then
+				extractAnimIds(v, outSet, (depth or 0) + 1)
+			end
+		end
+	end
+end
+
+pcall(function()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	if not assets then
+		return
+	end
+	local function readCfg(cfgMod)
+		if not (cfgMod and cfgMod:IsA("ModuleScript")) then
+			return
+		end
+		local ok, cfg = pcall(require, cfgMod)
+		if not (ok and type(cfg) == "table" and type(cfg.Animations) == "table") then
+			return
+		end
+		for k, v in pairs(cfg.Animations) do
+			local kl = tostring(k):lower()
+			if kl:find("punch", 1, true) or kl:find("parry", 1, true) then
+				extractAnimIds(v, punchAnimIds, 0)
+			end
+		end
+	end
+
+	local survs = assets:FindFirstChild("Survivors")
+	local base = survs and survs:FindFirstChild("Guest1337")
+	if base then
+		readCfg(base:FindFirstChild("Config"))
+	end
+
+	local skins = assets:FindFirstChild("Skins")
+	local gSkins = skins and skins:FindFirstChild("Survivors") and skins.Survivors:FindFirstChild("Guest1337")
+	if gSkins then
+		for _, sk in ipairs(gSkins:GetChildren()) do
+			readCfg(sk:FindFirstChild("Config"))
+		end
+	end
+end)
+
+local function isLocalGuest(ch)
+	ch = ch or LocalPlayer.Character
+	if not (ch and ch.Parent and ch.Parent.Name == "Survivors") then
+		return false
+	end
+	local raw = tostring(ch:GetAttribute("CharacterName") or ch:GetAttribute("ActorDisplayName") or ch.Name)
+	local clean = raw:gsub("^[!#]+", ""):gsub("%s+", ""):lower()
+	return clean == "guest1337"
+end
+
+local function getLivePingSec()
+	local now = clock()
+	if (now - state.lastPingAt) < 0.25 then
+		return state.cachedPing
+	end
+	state.lastPingAt = now
+
+	local ok, pVal = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	if ok and type(pVal) == "number" and pVal == pVal and pVal > 0 and pVal < 2 then
+		state.cachedPing = clamp(pVal, 0.01, 0.35)
+		return state.cachedPing
+	end
+
+	local pingSec = 0.05
+	pcall(function()
+		local dp = Stats.Network.ServerStatsItem["Data Ping"]
+		local ms = dp and tonumber(dp:GetValue())
+		if ms and ms > 0 then
+			pingSec = clamp(ms / 1000, 0.01, 0.35)
+		end
+	end)
+	state.cachedPing = pingSec
+	return pingSec
+end
+
+local function updateRayFilter(myChar)
+	local filter = {}
+	local pf = Workspace:FindFirstChild("Players")
+	if pf then
+		filter[#filter + 1] = pf
+	end
+	if myChar then
+		filter[#filter + 1] = myChar
+	end
+	local cam = Workspace.CurrentCamera
+	if cam then
+		filter[#filter + 1] = cam
+	end
+	local hitboxes = Workspace:FindFirstChild("Hitboxes")
+	if hitboxes then
+		filter[#filter + 1] = hitboxes
+	end
+	losParams.FilterDescendantsInstances = filter
+end
+
+local function rayClear(origin, dest)
+	local delta = dest - origin
+	local dist = delta.Magnitude
+	if dist <= 0.35 then
+		return true
+	end
+	local dir = delta / dist
+	local cur = origin
+	local rem = dist
+
+	for _ = 1, 4 do
+		local hit = Workspace:Raycast(cur, dir * rem, losParams)
+		if not hit then
+			return true
+		end
+		local part = hit.Instance
+		if part and part:IsA("BasePart") and (part.Transparency >= 0.85 or not part.CanCollide) then
+			local step = (hit.Position - cur).Magnitude + 0.15
+			rem -= step
+			if rem <= 0.25 then
+				return true
+			end
+			cur = hit.Position + dir * 0.15
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function hasClearPunchPath(fromPos, toPos)
+	if not CONFIG.REQUIRE_CLEAR_WALL then
+		return true
+	end
+	local chestFrom = fromPos + v3(0, 0.9, 0)
+	local chestTo = toPos + v3(0, 0.9, 0)
+	if not rayClear(chestFrom, chestTo) then
+		return false
+	end
+	local headFrom = fromPos + v3(0, 2.0, 0)
+	local headTo = toPos + v3(0, 2.0, 0)
+	return rayClear(headFrom, headTo)
+end
+
+local function findValidClosestKiller(myChar, fromPos)
+	local pf = Workspace:FindFirstChild("Players")
+	local kf = pf and pf:FindFirstChild("Killers")
+	if not kf then
+		return nil
+	end
+
+	if CONFIG.REQUIRE_CLEAR_WALL then
+		updateRayFilter(myChar)
+	end
+
+	local bestRoot = nil
+	local bestDist = CONFIG.MAX_RANGE
+
+	for _, killer in ipairs(kf:GetChildren()) do
+		if killer:IsA("Model") and killer ~= myChar and not killer:HasTag("Ghost") then
+			local kRoot = killer:FindFirstChild("HumanoidRootPart") or killer.PrimaryPart
+			local kHum = killer:FindFirstChildOfClass("Humanoid")
+			if kRoot and kRoot:IsA("BasePart") and (not kHum or kHum.Health > 0) then
+				local diff = kRoot.Position - fromPos
+				local dist = diff.Magnitude
+				if dist <= bestDist and abs(diff.Y) <= CONFIG.MAX_HEIGHT_DIFF then
+					if hasClearPunchPath(fromPos, kRoot.Position) then
+						bestDist = dist
+						bestRoot = kRoot
+					end
+				end
+			end
+		end
+	end
+
+	return bestRoot
+end
+
+local function computeSilentCFrame(origCF)
+	local now = clock()
+	if not (active and CONFIG.ENABLED and now <= state.silentUntil) then
+		return nil
+	end
+	if state.activeTrack and (not state.activeTrack.IsPlaying or state.activeTrack.Speed <= 0) then
+		state.silentUntil = 0
+		state.activeTrack = nil
+		return nil
+	end
+
+	local ch = LocalPlayer.Character
+	if not isLocalGuest(ch) or ch:GetAttribute("Stunned") then
+		return nil
+	end
+
+	local pos = origCF.Position
+	local targetRoot = findValidClosestKiller(ch, pos)
+	if not targetRoot then
+		return nil
+	end
+
+	local tPos = targetRoot.Position
+	local vel = targetRoot.AssemblyLinearVelocity
+	local flatVel = v3(vel.X, 0, vel.Z)
+	if flatVel.Magnitude > 0.5 and CONFIG.PREDICTION_MULT > 0 then
+		if flatVel.Magnitude > 85 then
+			flatVel = flatVel.Unit * 85
+		end
+		local lead = clamp((0.12 + getLivePingSec() * CONFIG.PING_WEIGHT) * CONFIG.PREDICTION_MULT, 0, CONFIG.MAX_LEAD_SEC)
+		local pred = tPos + flatVel * lead
+		if CONFIG.REQUIRE_CLEAR_WALL then
+			local seg = pred - tPos
+			if seg.Magnitude > 0.25 then
+				local hit = Workspace:Raycast(tPos + v3(0, 1.0, 0), seg, losParams)
+				if hit then
+					pred = hit.Position - seg.Unit * 1.1
+				end
+			end
+		end
+		if hasClearPunchPath(pos, pred) then
+			tPos = pred
+		end
+	end
+
+	if (tPos - pos).Magnitude > CONFIG.MAX_RANGE + 1.5 then
+		return nil
+	end
+
+	local flat = v3(tPos.X - pos.X, 0, tPos.Z - pos.Z)
+	if flat.Magnitude < 0.05 then
+		return nil
+	end
+
+	local aimCF = cfNew(pos) * cfLookAt(pos, pos + flat.Unit).Rotation
+	state.lastAimCF = aimCF
+	return aimCF
+end
+
+local function installCharRepHook()
+	if charRepMod and wrappedSerialize and charRepMod.Serialize == wrappedSerialize then
+		return true
+	end
+
+	local sys = ReplicatedStorage:FindFirstChild("Systems")
+	local plr = sys and sys:FindFirstChild("Player")
+	local gm = plr and plr:FindFirstChild("Game")
+	local modScript = gm and gm:FindFirstChild("CharacterReplication")
+	if not (modScript and modScript:IsA("ModuleScript")) then
+		return false
+	end
+
+	local ok, mod = pcall(require, modScript)
+	if not (ok and type(mod) == "table" and not table.isfrozen(mod) and type(mod.Serialize) == "function") then
+		return false
+	end
+
+	origSerialize = mod.Serialize
+	wrappedSerialize = function(cf, vel)
+		if not active then
+			if mod.Serialize == wrappedSerialize then
+				mod.Serialize = origSerialize
+			end
+			return origSerialize(cf, vel)
+		end
+
+		if typeof(cf) == "CFrame" then
+			local okAim, spoofed = pcall(computeSilentCFrame, cf)
+			if okAim and typeof(spoofed) == "CFrame" then
+				cf = spoofed
+			end
+		end
+
+		return origSerialize(cf, vel)
+	end
+
+	charRepMod = mod
+	mod.Serialize = wrappedSerialize
+	return true
+end
+
+local function uninstallCharRepHook()
+	if charRepMod and origSerialize and wrappedSerialize then
+		if charRepMod.Serialize == wrappedSerialize then
+			charRepMod.Serialize = origSerialize
+		end
+	end
+	charRepMod = nil
+	origSerialize = nil
+	wrappedSerialize = nil
+end
+
+local function hookCharacter(ch)
+	clearList(charConns)
+	state.silentUntil = 0
+	state.activeTrack = nil
+	if not (ch and active) then
+		return
+	end
+
+	task.spawn(function()
+		local hum = ch:FindFirstChildOfClass("Humanoid") or ch:WaitForChild("Humanoid", 5)
+		local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
+		if not (active and ch.Parent and LocalPlayer.Character == ch) then
+			return
+		end
+
+		installCharRepHook()
+
+		if animator then
+			charConns[#charConns + 1] = animator.AnimationPlayed:Connect(function(track)
+				if not (active and CONFIG.ENABLED and isLocalGuest(ch)) then
+					return
+				end
+				local anim = track and track.Animation
+				local aid = anim and tostring(anim.AnimationId):match("%d+")
+				local aName = string.lower(tostring((anim and anim.Name) or (track and track.Name) or ""))
+
+				if (aid and punchAnimIds[aid]) or aName:find("punch", 1, true) or aName:find("parry", 1, true) then
+					installCharRepHook()
+					state.activeTrack = track
+					state.silentUntil = clock() + CONFIG.ACTIVE_WINDOW_SEC
+					track.Stopped:Once(function()
+						if state.activeTrack == track then
+							state.activeTrack = nil
+							state.silentUntil = 0
+						end
+					end)
+				end
+			end)
+		end
+
+		if hum then
+			charConns[#charConns + 1] = hum.Died:Connect(function()
+				state.silentUntil = 0
+				state.activeTrack = nil
+			end)
+		end
+	end)
+end
+
+local function unload()
+	if not active then
+		return
+	end
+	active = false
+	state.silentUntil = 0
+	state.activeTrack = nil
+	uninstallCharRepHook()
+	clearList(charConns)
+	clearList(conns)
+	rawset(_G, "__GUEST1337_SILENT_UNLOAD", nil)
+end
+
+installCharRepHook()
+if LocalPlayer.Character then
+	hookCharacter(LocalPlayer.Character)
+end
+
+conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(function(ch)
+	if active then
+		task.delay(0.35, function()
+			if active and LocalPlayer.Character == ch then
+				hookCharacter(ch)
+			end
+		end)
+	end
+end)
+
+rawset(_G, "__GUEST1337_SILENT_UNLOAD", unload)
+rawset(_G, "GUEST1337_SILENT_AIM", {
+	config = CONFIG,
+	state = state,
+	setEnabled = function(v)
+		CONFIG.ENABLED = (v == true)
+		if not CONFIG.ENABLED then
+			state.silentUntil = 0
+			state.activeTrack = nil
+		end
+	end,
+	setMaxRange = function(n)
+		CONFIG.MAX_RANGE = clamp(tonumber(n) or 16, 4, 40)
+	end,
+	setRequireClearWall = function(v)
+		CONFIG.REQUIRE_CLEAR_WALL = (v == true)
+	end,
+	setPrediction = function(n)
+		CONFIG.PREDICTION_MULT = clamp(tonumber(n) or 1.0, 0, 2.0)
+	end,
+	unload = unload,
+})
